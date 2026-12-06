@@ -7,18 +7,21 @@
 流程概览::
 
     process(event, album_id)
+      ├── 参数校验 / 权限校验
       ├── 限频检查（同一聊天同一本子在窗口内只允许一次）
-      ├── 图片数量预检（防止超大本子耗尽资源）
       ├── 专辑锁（同一本子不重复处理）
-      └── FIFO 信号量（按请求顺序放行）
-            ├── 1. 缓存命中 -> 直接发送
-            ├── 2. 下载（子进程隔离）
-            ├── 3. 收集图片
-            ├── 4. 转 PDF
-            ├── 5. 统一命名 + 更新缓存映射
-            ├── 6. ZIP 压缩（可选）
-            ├── 7. 发送文件 + 撤回状态消息
-            └── finally: 清理临时目录 + LRU 淘汰
+      ├── 缓存命中 -> 不进队列，直接发送
+      └── 缓存未命中
+            ├── FIFO 信号量（按请求顺序放行）
+            └── _run_pipeline
+                  ├── 1. 图片数量预检（只在真的需要下载时才联网）
+                  ├── 2. 下载（子进程隔离）
+                  ├── 3. 收集图片
+                  ├── 4. 转 PDF
+                  ├── 5. 统一命名 + 更新缓存映射
+                  ├── 6. ZIP 压缩（可选）
+                  ├── 7. 发送文件 + 撤回状态消息
+                  └── finally: 清理临时目录 / ZIP / LRU 淘汰 / 退还限频
 """
 
 from __future__ import annotations
@@ -48,7 +51,7 @@ from jmcomic_core.fifo_semaphore import FIFOSemaphore
 from jmcomic_core.file_sender import FileSender
 from jmcomic_core.file_server import FileServer
 from jmcomic_core.message_manager import MessageManager
-from jmcomic_core.names import build_pdf_name, sanitize_title
+from jmcomic_core.names import build_file_name, build_pdf_name, sanitize_title
 
 
 class DownloadService:
@@ -102,8 +105,11 @@ class DownloadService:
     async def setup(self) -> None:
         """初始化：装配缓存、启动文件服务器、解析传输模式。"""
         self._cache.setup()
-        self._cache.sync_disk_to_memory()
+        # 顺序很重要：先按索引清理脏文件，再把磁盘上合法的残留补登记。
+        # 反过来的话 sync_disk_to_memory 会把待清理的中间 PDF / 孤本也写进映射表，
+        # 清理逻辑的判断条件就再也命中不了。
         self._cleanup_dirty_files()
+        self._cache.sync_disk_to_memory()
 
         # 解析传输模式（只在此处解析一次，避免宿主机容器状态变化导致不一致）
         configured_mode = self.config.transfer_mode
@@ -172,12 +178,7 @@ class DownloadService:
         for p in list(self._active_processes):
             if p.is_alive():
                 logger.info(f"正在终止残留下载子进程: PID={p.pid}")
-                p.terminate()
-                p.join(timeout=3)
-                if p.is_alive():
-                    logger.warning(f"子进程 {p.pid} 未响应 SIGTERM，强制杀死")
-                    p.kill()
-                    p.join(timeout=2)
+                await self._terminate_process(p, grace=3)
         if self._active_processes:
             logger.info(f"已清理 {len(self._active_processes)} 个下载子进程")
             self._active_processes.clear()
@@ -187,6 +188,22 @@ class DownloadService:
         if self._file_server:
             await self._file_server.stop()
         logger.info("JMComic 插件已卸载")
+
+    @staticmethod
+    async def _terminate_process(process: multiprocessing.Process, grace: float = 3.0) -> None:
+        """两级终止子进程。
+
+        ``join`` 是阻塞调用，直接放在事件循环上会让整个 bot 在卸载时卡住，
+        因此统一丢到线程里等。
+        """
+        with contextlib.suppress(OSError):
+            process.terminate()
+            await asyncio.to_thread(process.join, grace)
+        if process.is_alive():
+            logger.warning(f"子进程 {process.pid} 未响应 SIGTERM，强制杀死")
+            with contextlib.suppress(OSError):
+                process.kill()
+                await asyncio.to_thread(process.join, 2)
 
     # ================================================================
     #  缓存管理（对外命令使用）
@@ -200,8 +217,8 @@ class DownloadService:
         """当前缓存 PDF 数量。"""
         return self._cache.cached_count()
 
-    async def clear_cache(self) -> int:
-        """清空全部缓存，返回删除的文件数。"""
+    async def clear_cache(self) -> tuple[int, int, int]:
+        """清空缓存，返回 ``(PDF 数, ZIP 数, 临时目录数)``。"""
         return await self._cache.clear_all()
 
     # ================================================================
@@ -222,9 +239,14 @@ class DownloadService:
             return
 
         album_id = str(album_id).strip()
-        logger.info(f"[TRACE] process 接收到 album_id={album_id!r}")
         if not album_id.isdigit():
             yield event.plain_result("❌ 本子 ID 必须是数字")
+            return
+
+        # ---- 权限校验 ----
+        denied = self._check_permission(event)
+        if denied is not None:
+            yield event.plain_result(denied)
             return
 
         # ---- 限频检查 ----
@@ -237,42 +259,43 @@ class DownloadService:
                 yield event.plain_result(reject_msg)
                 return
 
-        # ---- 图片数量预检 ----
-        if self.config.max_image_count > 0:
-            too_many = await self._check_image_count(album_id)
-            if too_many is not None:
-                # 请求被挡在实际工作之前，退还刚占用的限频名额
-                await self._clear_rate_limit(chat_id, album_id)
-                yield event.plain_result(too_many)
-                return
+        try:
+            async with self._album_lock(album_id):
+                # 缓存命中走旁路：没必要为一个「秒发」的请求去排长队
+                cached_pdf = await self._cache.check(album_id)
 
-        self._debug(f"获取本子锁: {album_id} (当前锁数量: {len(self._locks)})")
+                if cached_pdf is not None:
+                    async for result in self._run_pipeline(
+                        event, album_id, chat_id, [], cached_pdf
+                    ):
+                        yield result
+                    return
 
-        async with self._album_lock(album_id):
-            tracked_ids: list[str] = []
-
-            # ---- 队列位置提示 ----
-            queued_count = self._fifo.queued
-            if queued_count > 0:
-                queue_msg = (
-                    f"⏳ 本子 {album_id} 已加入队列，前面还有 {queued_count} 个任务，请耐心等待..."
-                )
-                if (
-                    await self._msg.send_text(
-                        event,
-                        queue_msg,
-                        track=True,
-                        tracked_ids=tracked_ids,
+                tracked_ids: list[str] = []
+                queued_count = self._fifo.pending
+                if queued_count > 0:
+                    queue_msg = (
+                        f"⏳ 本子 {album_id} 已加入队列，"
+                        f"前面还有 {queued_count} 个任务，请耐心等待..."
                     )
-                    is None
-                ):
-                    yield event.plain_result(queue_msg)
+                    if (
+                        await self._msg.send_text(
+                            event,
+                            queue_msg,
+                            track=True,
+                            tracked_ids=tracked_ids,
+                        )
+                        is None
+                    ):
+                        yield event.plain_result(queue_msg)
 
-            async with self._fifo:
-                async for result in self._run_pipeline(event, album_id, chat_id, tracked_ids):
-                    yield result
-
-        self._gc_state()
+                async with self._fifo:
+                    async for result in self._run_pipeline(
+                        event, album_id, chat_id, tracked_ids, None
+                    ):
+                        yield result
+        finally:
+            self._gc_state()
 
     async def _run_pipeline(
         self,
@@ -280,38 +303,44 @@ class DownloadService:
         album_id: str,
         chat_id: str,
         tracked_ids: list[str],
+        cached_pdf: Path | None,
     ) -> AsyncGenerator[MessageEventResult, None]:
-        """FIFO 槽位获取后的核心流水线。"""
-        self._debug(f"FIFO 已获取，队列深度: {self._fifo.queued}")
+        """核心流水线。``cached_pdf`` 非空表示缓存命中，跳过下载与转换。"""
+        self._debug(f"开始处理，队列深度: {self._fifo.queued}")
         album_dir: Path | None = None
-        pdf_path: Path | None = None
+        pdf_path: Path | None = cached_pdf
+        zip_path: Path | None = None
         start_time = time.time()
-        from_cache = False
+        from_cache = cached_pdf is not None
         skipped_cache = False
+        failed = False
         album_title = album_id
 
         try:
-            # ---- 1. 检查缓存 ----
-            cached_pdf = await self._cache.check(album_id)
-            if cached_pdf:
-                pdf_path = cached_pdf
-                from_cache = True
-                file_size_mb = pdf_path.stat().st_size / 1024 / 1024
-                logger.info(f"PDF 缓存命中: {pdf_path.name} ({file_size_mb:.2f} MB)")
-                # 尝试获取标题以正确命名（文件可能被改名，必须接住新路径）
-                album_title, pdf_path = await self._refresh_cached_title(album_id, pdf_path)
+            # ---- 1. 缓存命中：标题直接从文件名反推，不再发一次网络请求 ----
+            if from_cache:
+                album_title = self._title_from_filename(album_id, pdf_path)
+                logger.info(f"PDF 缓存命中: {pdf_path.name}")
             else:
-                # ---- 2. 下载 ----
+                # ---- 2. 图片数量预检（只在真要下载时才联网）----
+                if self.config.max_image_count > 0:
+                    too_many = await self._check_image_count(album_id)
+                    if too_many is not None:
+                        failed = True
+                        yield event.plain_result(too_many)
+                        return
+
+                download_msg = f"📥 正在下载本子 {album_id}，完成后自动转换为 PDF..."
                 if (
                     await self._msg.send_text(
                         event,
-                        f"📥 正在下载本子 {album_id}，完成后自动转换为 PDF...",
+                        download_msg,
                         track=True,
                         tracked_ids=tracked_ids,
                     )
                     is None
                 ):
-                    yield event.plain_result(f"📥 正在下载本子 {album_id}，完成后自动转换为 PDF...")
+                    yield event.plain_result(download_msg)
                 album_dir = self.download_dir / album_id
                 if album_dir.exists():
                     logger.warning(f"检测到残留目录，正在清理: {album_dir}")
@@ -333,6 +362,7 @@ class DownloadService:
                         f"首张: {image_files[0].name}, 末张: {image_files[-1].name}"
                     )
                 if not image_files:
+                    failed = True
                     yield event.plain_result("❌ 下载完成后未找到图片文件")
                     return
 
@@ -343,6 +373,7 @@ class DownloadService:
                         f"本子 {album_id} 实际 {len(image_files)} 张图片，"
                         f"超过上限 {self.config.max_image_count}，放弃转换"
                     )
+                    failed = True
                     yield event.plain_result(
                         f"🚫 本子 {album_id} 实际共 {len(image_files)} 页，"
                         f"超过上限 {self.config.max_image_count} 页，已取消"
@@ -351,23 +382,29 @@ class DownloadService:
 
                 # ---- 4. 转 PDF ----
                 t0 = time.time()
-                logger.info(f"[TRACE] 转PDF: album_id={album_id!r}")
                 pdf_path = await convert_to_pdf(
                     image_files,
                     self.download_dir / f"{album_id}.pdf",
                     self.config.pdf_resolution,
+                    self.config.pdf_timeout,
                 )
                 self._debug(f"PDF 转换耗时: {time.time() - t0:.1f}s")
                 if not pdf_path or not pdf_path.exists():
+                    failed = True
                     yield event.plain_result("❌ PDF 转换失败")
                     return
-                file_size_mb = pdf_path.stat().st_size / 1024 / 1024
-                logger.info(f"PDF 生成成功: {pdf_path.name} ({file_size_mb:.2f} MB)")
+                logger.info(f"PDF 生成成功: {pdf_path.name}")
 
             # ---- 5. 统一命名（JM{id}-{title}.pdf）----
-            expected_name = build_pdf_name(album_id, album_title)
-            final_pdf_path = self.download_dir / expected_name
-            if pdf_path.resolve() != final_pdf_path.resolve():
+            # 缓存命中但文件名反推不出标题时（如旧的 {id}.pdf），保持原名不动，
+            # 免得把缓存改名成 JM{id}-{id}.pdf 这种无意义的名字。
+            expected_name = (
+                pdf_path.name
+                if from_cache and album_title == album_id
+                else build_pdf_name(album_id, album_title)
+            )
+            if pdf_path.name != expected_name:
+                final_pdf_path = self.download_dir / expected_name
                 try:
                     if final_pdf_path.exists():
                         final_pdf_path.unlink()
@@ -377,15 +414,18 @@ class DownloadService:
                     logger.warning(f"PDF 最终重命名失败: {e}，使用当前文件名")
                     expected_name = pdf_path.name
 
-            # 更新缓存映射（超大文件跳过缓存）
+            # 更新缓存映射：max_cache_count=0（不缓存）与超大文件都不登记
             pdf_size_mb = pdf_path.stat().st_size / 1024 / 1024
-            if self.config.max_cache_size_mb > 0 and pdf_size_mb > self.config.max_cache_size_mb:
+            if self.config.max_cache_count <= 0:
+                skipped_cache = True
+                self._debug(f"缓存已禁用 (max_cache_count=0)，跳过缓存登记: {expected_name}")
+            elif self.config.max_cache_size_mb > 0 and pdf_size_mb > self.config.max_cache_size_mb:
                 logger.info(
                     f"PDF 过大 ({pdf_size_mb:.1f} MB > {self.config.max_cache_size_mb} MB)，"
                     f"跳过缓存: {expected_name}"
                 )
                 skipped_cache = True
-            else:
+            elif not from_cache:
                 async with self._cache.cache_lock:
                     self._cache.cache_map[album_id] = expected_name
                     await self._cache.save_index()
@@ -395,15 +435,16 @@ class DownloadService:
             final_file_name = expected_name
             if self.config.enable_zip:
                 t0 = time.time()
+                zip_name = build_file_name(album_id, album_title, ".zip")
                 zip_path = await compress_to_zip(
                     pdf_path,
-                    self.download_dir / f"JM{album_id}-{album_title}.zip",
+                    self.download_dir / zip_name,
                     self.config.zip_password,
                 )
                 self._debug(f"ZIP 压缩耗时: {time.time() - t0:.1f}s")
                 if zip_path:
                     final_file_path = zip_path
-                    final_file_name = f"JM{album_id}-{album_title}.zip"
+                    final_file_name = zip_name
                     self._debug(f"ZIP 文件大小: {zip_path.stat().st_size / 1024 / 1024:.2f} MB")
                 else:
                     logger.warning(f"ZIP 压缩失败，回退发送原始 PDF: {pdf_path.name}")
@@ -415,14 +456,6 @@ class DownloadService:
 
             # 文件发送成功后撤回所有状态消息
             await self._msg.recall_all(event, tracked_ids)
-
-            # 清理 ZIP 临时文件
-            if self.config.enable_zip and final_file_path.suffix.lower() == ".zip":
-                try:
-                    final_file_path.unlink()
-                    logger.info(f"已清理临时 ZIP: {final_file_path.name}")
-                except OSError as e:
-                    logger.warning(f"清理 ZIP 失败: {e}")
 
             if self.config.enable_zip and self.config.zip_password:
                 yield event.plain_result(f"🔐 压缩包密码: {self.config.zip_password}")
@@ -438,14 +471,24 @@ class DownloadService:
                 self._rate_limits.setdefault(chat_id, {})[album_id] = time.time()
 
         except asyncio.TimeoutError:
+            failed = True
             logger.error(f"下载本子 {album_id} 超时（子进程已终止）")
             yield event.plain_result(
                 f"❌ 下载超时（{self.config.download_timeout}s），请稍后重试。"
             )
         except Exception as e:
+            failed = True
             logger.error(f"下载本子 {album_id} 时出错: {e}", exc_info=True)
             yield event.plain_result(f"❌ 下载失败: {e}")
         finally:
+            # 清理临时 ZIP（无论发送成功与否，都在这里收口）
+            if zip_path and zip_path.exists():
+                try:
+                    zip_path.unlink()
+                    logger.info(f"已清理临时 ZIP: {zip_path.name}")
+                except OSError as e:
+                    logger.warning(f"清理 ZIP 失败: {e}")
+
             # 清理临时图片目录
             if self.config.auto_cleanup and album_dir and album_dir.exists():
                 try:
@@ -458,17 +501,52 @@ class DownloadService:
             if pdf_path:
                 await self._cache.cleanup(keep_path=pdf_path)
 
-            # 超大文件：发送后删除，不占磁盘
+            # 不缓存的文件（禁用缓存 / 超大文件）：发送后删除，不占磁盘
             if skipped_cache and pdf_path and pdf_path.exists():
                 try:
                     pdf_path.unlink()
-                    logger.info(f"已删除超大缓存文件: {pdf_path.name}")
+                    logger.info(f"已删除非缓存文件: {pdf_path.name}")
                 except OSError as e:
-                    logger.warning(f"删除超大缓存文件失败: {e}")
+                    logger.warning(f"删除非缓存文件失败: {e}")
+
+            # 失败时必须退还限频名额，否则一次网络抖动会让用户在整个窗口内无法重试
+            if failed and self.config.rate_limit_window > 0:
+                await self._clear_rate_limit(chat_id, album_id)
 
     # ================================================================
     #  辅助方法
     # ================================================================
+
+    @staticmethod
+    def _event_is_admin(event: AstrMessageEvent) -> bool:
+        """尽力判断发送者是否为管理员。"""
+        checker = getattr(event, "is_admin", None)
+        if callable(checker):
+            try:
+                return bool(checker())
+            except Exception:
+                return False
+        return getattr(event, "role", None) in ("admin", "owner")
+
+    def _check_permission(self, event: AstrMessageEvent) -> str | None:
+        """权限校验：命中限制时返回拒绝消息，否则返回 None。"""
+        if self.config.admin_only and not self._event_is_admin(event):
+            return "🚫 本子下载指令仅限管理员使用"
+
+        allowed_groups = self.config.allowed_group_ids
+        if allowed_groups:
+            raw_gid = None
+            getter = getattr(event, "get_group_id", None)
+            if callable(getter):
+                with contextlib.suppress(Exception):
+                    raw_gid = getter()
+            try:
+                gid = int(raw_gid) if raw_gid is not None else None
+            except (TypeError, ValueError):
+                gid = None
+            if gid is None or gid not in allowed_groups:
+                return "🚫 本群未启用本子下载"
+        return None
 
     @contextlib.asynccontextmanager
     async def _album_lock(self, album_id: str) -> AsyncGenerator[asyncio.Lock, None]:
@@ -510,7 +588,7 @@ class DownloadService:
         return None
 
     async def _clear_rate_limit(self, chat_id: str, album_id: str) -> None:
-        """撤销限频记录，用于请求在真正开工前就被拒绝的场景。"""
+        """撤销限频记录，用于请求失败或开工前就被拒绝的场景。"""
         async with self._rate_limit_lock:
             albums = self._rate_limits.get(chat_id)
             if not albums:
@@ -518,18 +596,6 @@ class DownloadService:
             albums.pop(album_id, None)
             if not albums:
                 self._rate_limits.pop(chat_id, None)
-
-    @staticmethod
-    def _fetch_album_detail(album_id: str):
-        """同步获取本子详情。
-
-        jmcomic 用的是阻塞式 HTTP 客户端（curl_cffi），必须放到线程里跑，否则一次
-        查询就会把整个 AstrBot 事件循环卡住（网络差时可达数十秒，期间 bot 完全无响应）。
-        """
-        import jmcomic
-
-        client = jmcomic.JmOption.default().new_jm_client()
-        return client.get_album_detail(album_id)
 
     @staticmethod
     def _count_album_images(album_id: str, limit: int) -> int:
@@ -577,43 +643,6 @@ class DownloadService:
             return f"🚫 本子 {album_id} 共 {page_count} 页，超过上限 {limit} 页，拒绝下载"
         return None
 
-    async def _refresh_cached_title(self, album_id: str, pdf_path: Path) -> tuple[str, Path]:
-        """缓存命中时刷新标题，并把缓存文件同步改成规范文件名。
-
-        Returns:
-            ``(标题, 实际路径)``。**调用方必须使用返回的路径**——文件可能已被改名，
-            继续用旧路径会导致后续 rename 删掉刚改好的缓存文件。
-
-        网络查询失败时不再退化成 ``JM{id}-{id}.pdf`` 这种无意义名字，
-        而是从现有文件名反推标题、原地保留。
-        """
-        fallback_title = self._title_from_filename(album_id, pdf_path)
-        try:
-            album = await asyncio.to_thread(self._fetch_album_detail, album_id)
-        except Exception as e:
-            logger.warning(f"获取缓存本子标题失败，沿用现有文件名: {e}")
-            return fallback_title, pdf_path
-
-        if not album:
-            return fallback_title, pdf_path
-
-        album_title = sanitize_title(album.title)
-        expected_name = build_pdf_name(album_id, album_title)
-        if pdf_path.name == expected_name:
-            return album_title, pdf_path
-
-        new_pdf_path = pdf_path.parent / expected_name
-        try:
-            if new_pdf_path.exists():
-                new_pdf_path.unlink()
-            pdf_path.rename(new_pdf_path)
-        except OSError as e:
-            logger.warning(f"缓存文件重命名失败: {e}，保留原文件名")
-            return fallback_title, pdf_path
-
-        logger.info(f"缓存文件已重命名为: {new_pdf_path.name}")
-        return album_title, new_pdf_path
-
     @staticmethod
     def _title_from_filename(album_id: str, pdf_path: Path) -> str:
         """从 ``JM{id}-{title}.pdf`` 反推标题，取不到则退回 album_id。"""
@@ -650,11 +679,15 @@ class DownloadService:
         1. 带编号的下载临时目录（如 448016/），内有不完整图片
         2. 中间 PDF 文件（{album_id}.pdf），已重命名为 JM 前缀后即为废稿
         3. JM 前缀 PDF 未在 cache_map 中注册的孤本
+
+        第 2、3 类依赖索引文件判定，只在索引可信时执行：索引丢失/损坏时无法
+        区分「中间产物」与「旧格式缓存」，宁可留着也不能误删。
         """
         if not self.download_dir or not self.download_dir.exists():
             return
 
         cache_ids = set(self._cache.cache_map.keys())
+        index_ok = self._cache.index_available
         cleaned_dirs = 0
         cleaned_pdfs = 0
 
@@ -667,14 +700,13 @@ class DownloadService:
                     logger.info(f"已清理残留下载目录: {entry.name}")
                 except Exception as e:
                     logger.warning(f"清理残留目录失败: {entry.name}: {e}")
+                continue
+
+            if not index_ok or not entry.is_file() or entry.suffix.lower() != ".pdf":
+                continue
 
             # 2. 清理中间 PDF（{album_id}.pdf 且不在 cache_map 中）
-            elif (
-                entry.is_file()
-                and entry.suffix.lower() == ".pdf"
-                and entry.stem.isdigit()
-                and entry.stem not in cache_ids
-            ):
+            if entry.stem.isdigit() and entry.stem not in cache_ids:
                 try:
                     entry.unlink()
                     cleaned_pdfs += 1
@@ -683,12 +715,7 @@ class DownloadService:
                     logger.warning(f"清理中间 PDF 失败: {entry.name}: {e}")
 
             # 3. 清理 JM 前缀但在 cache_map 中无记录的孤本 PDF
-            elif (
-                entry.is_file()
-                and entry.suffix.lower() == ".pdf"
-                and entry.stem.startswith("JM")
-                and "-" in entry.stem
-            ):
+            elif entry.stem.startswith("JM") and "-" in entry.stem:
                 album_id = entry.stem[2:].split("-", 1)[0]
                 if album_id.isdigit() and album_id not in cache_ids:
                     try:

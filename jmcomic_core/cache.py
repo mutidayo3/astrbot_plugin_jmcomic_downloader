@@ -9,6 +9,7 @@ import asyncio
 import contextlib
 import json
 import os
+import shutil
 from collections.abc import Callable
 from pathlib import Path
 
@@ -33,6 +34,9 @@ class CacheManager:
         self._cache_lock = asyncio.Lock()
         self._cache_map: dict[str, str] = {}  # album_id -> pdf_filename
         self._index_file: Path | None = None
+        # 索引文件是否存在且解析成功。只有索引可信时才允许按索引做孤本清理，
+        # 否则索引损坏会导致整目录 PDF 被当成垃圾删除。
+        self._index_available = False
 
     # ---- 公共属性 ----
 
@@ -46,6 +50,11 @@ class CacheManager:
         """保护 ``_cache_map`` 和磁盘索引的全局异步锁。"""
         return self._cache_lock
 
+    @property
+    def index_available(self) -> bool:
+        """磁盘索引是否可用（存在且解析成功）。"""
+        return self._index_available
+
     # ---- 初始化 ----
 
     def setup(self) -> None:
@@ -58,6 +67,9 @@ class CacheManager:
 
         用于插件启动时恢复磁盘缓存到内存，应对上次运行映射表未持久化的情况。
         识别两种命名格式：``{album_id}.pdf`` 和 ``JM{album_id}-{title}.pdf``。
+
+        注意：必须在脏文件清理**之后**调用，否则它会把待清理的中间产物与孤本
+        也登记进映射表，让清理逻辑永远失效。
         """
         for pdf in self._list_cached():
             album_id = self._extract_album_id(pdf.stem)
@@ -68,12 +80,18 @@ class CacheManager:
 
     def _load_index(self) -> None:
         """从磁盘加载缓存索引到内存映射表。"""
-        if self._index_file and self._index_file.exists():
-            try:
-                with open(self._index_file, encoding="utf-8") as f:
-                    self._cache_map = json.load(f)
-            except (OSError, json.JSONDecodeError):
-                self._cache_map = {}
+        self._index_available = False
+        if not self._index_file or not self._index_file.exists():
+            return
+        try:
+            with open(self._index_file, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(data, dict):
+            return
+        self._cache_map = {str(k): str(v) for k, v in data.items()}
+        self._index_available = True
 
     async def save_index(self) -> None:
         """将内存映射表持久化到磁盘（原子写入）。
@@ -115,12 +133,14 @@ class CacheManager:
                     return pdf_path
                 self._debug(f"内存映射命中但文件不存在: {album_id} -> {filename}，已清理")
                 del self._cache_map[album_id]
+                await self.save_index()
 
             # 2. 尝试标准 ID 命名
             pdf_path = self.download_dir / f"{album_id}.pdf"
             if pdf_path.exists() and pdf_path.stat().st_size > 0:
                 self._cache_map[album_id] = pdf_path.name
                 os.utime(pdf_path, None)
+                await self.save_index()
                 self._debug(f"缓存命中 (磁盘扫描): {album_id} -> {pdf_path.name}")
                 return pdf_path
 
@@ -163,20 +183,36 @@ class CacheManager:
                 await self.save_index()
                 self._debug(f"缓存淘汰完成: 删除 {evicted} 个, 剩余 {len(cached) - evicted} 个")
 
-    async def clear_all(self) -> int:
-        """清空全部缓存（删除所有 PDF 与索引），返回删除的文件数。"""
+    async def clear_all(self) -> tuple[int, int, int]:
+        """清空缓存目录，返回 ``(删除的 PDF 数, 删除的 ZIP 数, 删除的临时目录数)``。
+
+        除 PDF 外一并清理残留的 ZIP 与数字命名的临时下载目录——这两类文件在
+        发送失败或 ``auto_cleanup=false`` 时会长期堆积，此前没有任何清理入口。
+        """
         async with self._cache_lock:
-            cached = self._list_cached()
-            removed = 0
-            for pdf in cached:
-                try:
+            removed_pdf = 0
+            for pdf in self._list_cached():
+                with contextlib.suppress(OSError):
                     pdf.unlink()
-                    removed += 1
-                except OSError:
-                    pass
+                    removed_pdf += 1
+
+            removed_zip = 0
+            removed_dir = 0
+            if self.download_dir and self.download_dir.exists():
+                for entry in self.download_dir.iterdir():
+                    try:
+                        if entry.is_file() and entry.suffix.lower() == ".zip":
+                            entry.unlink()
+                            removed_zip += 1
+                        elif entry.is_dir() and entry.name.isdigit():
+                            shutil.rmtree(entry, ignore_errors=True)
+                            removed_dir += 1
+                    except OSError:
+                        continue
+
             self._cache_map.clear()
             await self.save_index()
-            return removed
+            return removed_pdf, removed_zip, removed_dir
 
     # ---- 辅助 ----
 
@@ -192,13 +228,23 @@ class CacheManager:
         return None
 
     def _list_cached(self) -> list[Path]:
-        """列出所有缓存 PDF，按 atime 降序排列（最新的在前）。"""
+        """列出所有缓存 PDF，按 atime 降序排列（最新的在前）。
+
+        ``stat`` 失败（文件被并发删除）时跳过该条目，而不是让整个扫描抛异常。
+        """
         if not self.download_dir or not self.download_dir.exists():
             return []
-        pdfs = [
-            f for f in self.download_dir.iterdir() if f.is_file() and f.suffix.lower() == ".pdf"
-        ]
-        return sorted(pdfs, key=lambda p: p.stat().st_atime, reverse=True)
+        entries: list[tuple[float, Path]] = []
+        for f in self.download_dir.iterdir():
+            if not f.is_file() or f.suffix.lower() != ".pdf":
+                continue
+            try:
+                atime = f.stat().st_atime
+            except OSError:
+                continue
+            entries.append((atime, f))
+        entries.sort(key=lambda item: item[0], reverse=True)
+        return [p for _, p in entries]
 
     def cached_count(self) -> int:
         """当前缓存 PDF 数量。"""

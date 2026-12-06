@@ -47,7 +47,15 @@
     "minimum": 1.0,
     "maximum": 1200.0,
     "description": "PDF 分辨率 DPI",
-    "hint": "控制 PDF 页面尺寸（DPI 越高页面越小、印刷越精细）。不会重新编码图片，因此不影响文件大小——想减小体积请把 image_format 设为 jpg"
+    "hint": "每页尺寸按图片自身像素与 DPI 换算，纵横比与图片一致不会被拉伸（DPI 越高页面越小、印刷越精细）。不会重新编码图片，因此不影响文件大小——想减小体积请把 image_format 设为 jpg"
+  },
+  "pdf_timeout": {
+    "type": "int",
+    "default": 600,
+    "minimum": 10,
+    "maximum": 7200,
+    "description": "PDF 转换超时时间（秒）",
+    "hint": "图片转 PDF 的最大等待时间，超时会中止本次转换并清理半成品文件"
   },
   "file_server_port": {
     "type": "int",
@@ -126,5 +134,17 @@
     "default": true,
     "description": "自动撤回状态消息",
     "hint": "开启后，排队提示、进度更新等文字消息会在发送 30 秒后自动撤回，群聊中最终只留下文件。错误消息和密码提示不会被撤回"
+  },
+  "admin_only": {
+    "type": "bool",
+    "default": false,
+    "description": "仅管理员可下载",
+    "hint": "开启后 /jmcomic 只有 AstrBot 管理员可用，普通群成员会收到拒绝提示。用于避免任意用户触发下载"
+  },
+  "allowed_groups": {
+    "type": "string",
+    "default": "",
+    "description": "允许使用的群号白名单",
+    "hint": "多个群号用英文逗号分隔，例如 123456,789012。留空表示不限制（所有群与私聊均可使用）；填写后未列出的群与私聊都会被拒绝"
   }
 }

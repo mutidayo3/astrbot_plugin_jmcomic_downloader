@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import multiprocessing
 import shutil
 import signal
@@ -18,6 +19,14 @@ from astrbot.api import logger
 from jmcomic_core.worker import download_album_worker
 
 
+def _count_files(path: Path) -> int:
+    """统计目录下的文件数量（放到线程里跑，避免大目录阻塞事件循环）。"""
+    try:
+        return sum(1 for f in path.rglob("*") if f.is_file())
+    except OSError:
+        return 0
+
+
 class Downloader:
     """JMComic 本子下载器，在独立子进程中执行下载任务。
 
@@ -27,6 +36,7 @@ class Downloader:
     - 超时后两级终止（SIGTERM -> SIGKILL）
     - 详细的 exitcode 诊断（OOM Killer、崩溃等）
     - 支持外部 active_processes 集合追踪，便于统一清理
+    - 所有 join 都放在线程中执行，超时路径不会卡住事件循环
     """
 
     def __init__(
@@ -96,32 +106,60 @@ class Downloader:
 
         except asyncio.TimeoutError:
             logger.error(f"下载子进程超时，正在终止: PID={process.pid}")
-            process.terminate()
-            try:
-                process.join(timeout=5)
-                if process.is_alive():
-                    logger.warning(f"子进程 {process.pid} 未响应 SIGTERM，强制杀死")
-                    process.kill()
-                    process.join(timeout=3)
-            except OSError:
-                pass
-
+            # 终止与回收都在线程里做：join 是阻塞调用，直接放在事件循环上
+            # 会卡住整个 bot（最长 8 秒）。
+            await self._terminate(process)
             if download_dir.exists():
-                shutil.rmtree(download_dir, ignore_errors=True)
+                await asyncio.to_thread(shutil.rmtree, download_dir, ignore_errors=True)
                 logger.info(f"已清理超时的不完整下载: {download_dir}")
             raise
 
         finally:
+            # 这里只做非阻塞操作：任务可能正被取消，await 会立刻抛 CancelledError
             if process.is_alive():
                 process.terminate()
-                process.join(timeout=3)
             parent_conn.close()
             self._active_processes.discard(process)
             self._debug(f"下载子进程已结束: PID={process.pid}, exitcode={process.exitcode}")
 
-        file_count = sum(1 for _ in download_dir.rglob("*") if _.is_file())
+        self._flatten_album_dir(download_dir, album_id)
+        file_count = await asyncio.to_thread(_count_files, download_dir)
         logger.info(f"下载完成: {album_title} (共 {file_count} 个文件)")
         return album_title
+
+    async def _terminate(self, process: multiprocessing.Process, grace: float = 5.0) -> None:
+        """两级终止子进程，所有阻塞调用都丢到线程里。"""
+        with contextlib.suppress(OSError):
+            process.terminate()
+        with contextlib.suppress(OSError):
+            await asyncio.to_thread(process.join, grace)
+        if process.is_alive():
+            logger.warning(f"子进程 {process.pid} 未响应 SIGTERM，强制杀死")
+            with contextlib.suppress(OSError):
+                process.kill()
+                await asyncio.to_thread(process.join, 3)
+
+    @staticmethod
+    def _flatten_album_dir(download_dir: Path, album_id: str) -> None:
+        """把 jmcomic 多建的一层 ``{album_id}/`` 目录压平。
+
+        worker 里用的是 ``dir_rule.rule = "Aid"``，它会在 base_dir 下再拼一层
+        album_id；而 base_dir 本身已经是 ``downloads/{album_id}``，于是图片落
+        在 ``downloads/{id}/{id}/...``。多一层不影响 rglob 收集，但会让目录结构
+        和文档不一致，这里顺手拍平（章节目录作为整体上移，不会打乱排序）。
+        """
+        nested = download_dir / album_id
+        if not nested.is_dir():
+            return
+        try:
+            for child in list(nested.iterdir()):
+                target = download_dir / child.name
+                if target.exists():
+                    continue
+                shutil.move(str(child), str(target))
+            nested.rmdir()
+        except OSError as e:
+            logger.warning(f"拍平下载目录失败（不影响功能）: {e}")
 
     @staticmethod
     def _diagnose_exitcode(exitcode: int | None) -> str:

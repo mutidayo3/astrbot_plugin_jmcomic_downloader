@@ -111,19 +111,35 @@ def get_host_ip(file_server_port: int = 18790) -> str:
     return "127.0.0.1"
 
 
+# img2pdf 能原样嵌入的图片格式。gif 不在其中——放进来会让整本转换直接失败，
+# 而 jmcomic 的 suffix_map 只会产出 jpg/webp/png，gif 属于异常残留，直接忽略。
+_SUPPORTED_IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp"})
+
+
+def _natural_sort_key(rel: Path) -> tuple[tuple[int, int, str], ...]:
+    """按路径逐段的自然序排序键。
+
+    只取文件名里的数字是不够的：多章节本子每章都会重新从 ``00001.jpg`` 编号，
+    只看 ``stem`` 会让不同章节的同名文件得到完全相同的键，最终顺序取决于
+    ``rglob`` 的目录遍历顺序（不可靠，可能串页）。这里把每一级目录也纳入
+    比较，章节目录里的数字同样按数值排序（第1章 -> 第2章 -> 第10章）。
+    """
+    key: list[tuple[int, int, str]] = []
+    for part in rel.parts:
+        digits = "".join(ch for ch in part if ch.isdigit())
+        key.append((0, int(digits), part) if digits else (1, 0, part))
+    return tuple(key)
+
+
 def collect_image_files(image_dir: Path) -> list[Path]:
-    """递归收集并按文件名中的数字排序图片文件。"""
+    """递归收集图片文件，并按「章节目录 + 页号」的自然顺序排序。"""
     if not image_dir or not image_dir.exists():
         return []
 
     image_files = [
         f
         for f in image_dir.rglob("*")
-        if f.is_file() and f.suffix.lower() in {".webp", ".jpg", ".jpeg", ".png", ".gif"}
+        if f.is_file() and f.suffix.lower() in _SUPPORTED_IMAGE_SUFFIXES
     ]
 
-    def sort_key(p: Path) -> tuple[int, str]:
-        digits = "".join(ch for ch in p.stem if ch.isdigit())
-        return (int(digits) if digits else 0, p.stem)
-
-    return sorted(image_files, key=sort_key)
+    return sorted(image_files, key=lambda p: _natural_sort_key(p.relative_to(image_dir)))

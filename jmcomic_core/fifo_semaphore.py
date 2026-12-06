@@ -28,20 +28,32 @@ class FIFOSemaphore:
     def __init__(self, value: int = 1):
         if value < 1:
             raise ValueError(f"Semaphore value must be >= 1, got {value}")
+        self._max_value = value
         self._value = value
+        self._in_flight = 0  # 已持有槽位（正在执行）的协程数
         self._waiters: list[asyncio.Future] = []
         self._queue_lock = asyncio.Lock()  # 保护 _waiters 列表的并发访问
 
     @property
     def queued(self) -> int:
-        """当前排队等待的协程数量。"""
+        """当前排队等待的协程数量（不含正在执行的）。"""
         return len(self._waiters)
+
+    @property
+    def pending(self) -> int:
+        """排在新请求前面的任务总数 = 正在执行的 + 正在等待的。
+
+        用于给用户提示「前面还有 N 个任务」。只看 ``queued`` 会漏掉正在
+        执行的那个，``max_concurrent=1`` 时甚至永远提示不出来。
+        """
+        return self._in_flight + len(self._waiters)
 
     async def acquire(self) -> None:
         FIFOSemaphore._acquired_var.set(False)
         async with self._queue_lock:
             if self._value > 0:
                 self._value -= 1
+                self._in_flight += 1
                 FIFOSemaphore._acquired_var.set(True)
                 return
             fut: asyncio.Future = asyncio.get_running_loop().create_future()
@@ -75,9 +87,13 @@ class FIFOSemaphore:
             if self._waiters:
                 with_fut = self._waiters.pop(0)
             if with_fut is None:
-                self._value += 1
+                # 没有等待者：槽位真正归还，执行中计数减一
+                if self._value < self._max_value:
+                    self._value += 1
+                    self._in_flight = max(0, self._in_flight - 1)
                 return
             if not with_fut.done():
+                # 槽位直接移交给下一个等待者：_in_flight 不变
                 loop.call_soon(self._wake, with_fut)
                 return
             # Future 已取消，继续找下一个
@@ -104,4 +120,7 @@ class FIFOSemaphore:
         return False
 
     def __repr__(self) -> str:
-        return f"<FIFOSemaphore value={self._value} waiters={len(self._waiters)}>"
+        return (
+            f"<FIFOSemaphore value={self._value} in_flight={self._in_flight} "
+            f"waiters={len(self._waiters)}>"
+        )

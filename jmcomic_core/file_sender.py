@@ -22,6 +22,34 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
 from astrbot.api.message_components import File
 
+# 永久性失败的特征：重试只会白白拖长时间，直接失败并提示。
+# QQ 的 Highway 中断是随机的（无规律断点），不属于这一类，仍走退避重试。
+_PERMANENT_UPLOAD_ERROR_HINTS = (
+    "not admin",
+    "not permitted",
+    "permission",
+    "no privilege",
+    "无权限",
+    "没有权限",
+    "too large",
+    "file too big",
+    "文件过大",
+    "上传文件过大",
+    "file not found",
+    "路径不存在",
+    "文件不存在",
+    "未知文件类型",
+)
+
+
+def _is_permanent_upload_error(exc: Exception) -> bool:
+    """判断上传异常是否为不可重试的永久性错误。"""
+    if isinstance(exc, TypeError):
+        # 事件类型不匹配之类的编程性错误，重试无意义
+        return True
+    text = str(exc).lower()
+    return any(hint in text for hint in _PERMANENT_UPLOAD_ERROR_HINTS)
+
 
 class FileSender:
     """文件发送器，按已解析的传输模式发送文件给用户。
@@ -51,13 +79,13 @@ class FileSender:
         self._debug = debug_callback or (lambda msg: None)
         self.upload_retry = max(1, upload_retry)
 
-    def _build_file_ref(self, file_path: Path) -> str:
+    def _build_file_ref(self, mode: str, file_path: Path) -> str:
         """构造交给 OneBot 的 file 参数。
 
         - docker 模式：HTTP URL（文件名做百分号编码，保证中日文文件名在请求行中合法）
         - local 模式：本地绝对路径
         """
-        if self.mode == "docker" and self.file_url_base:
+        if mode == "docker" and self.file_url_base:
             return f"{self.file_url_base}/{quote(file_path.name, safe='')}"
         if not file_path.is_absolute():
             file_path = file_path.resolve()
@@ -80,16 +108,18 @@ class FileSender:
         """
         # docker 模式必须有可用的文件服务器地址，否则拼出来的 URL 会退化成
         # 相对路径，协议端只能按本地路径解析并报错。此时回退本地路径更可能成功。
-        if self.mode == "docker" and not self.file_url_base:
+        # 用局部变量降级：改 self.mode 会让后续消息永久停留在 local，无法恢复。
+        mode = self.mode
+        if mode == "docker" and not self.file_url_base:
             logger.warning(
                 "docker 传输模式缺少 file_server_base_url，已回退为本地路径发送。"
                 "若 AstrBot 与协议端确实不在同一文件系统，请在插件配置中填写该地址。"
             )
-            self.mode = "local"
+            mode = "local"
 
-        file_ref = self._build_file_ref(file_path)
+        file_ref = self._build_file_ref(mode, file_path)
         self._debug(
-            f"发送模式={self.mode}, 文件={file_name}, 路径={file_path}, file 参数={file_ref}"
+            f"发送模式={mode}, 文件={file_name}, 路径={file_path}, file 参数={file_ref}"
         )
 
         if event.get_platform_name() != "aiocqhttp":
@@ -105,6 +135,9 @@ class FileSender:
                     logger.info(f"第 {attempt}/{self.upload_retry} 次尝试上传成功: {file_name}")
                 return
             except Exception as e:
+                if _is_permanent_upload_error(e):
+                    logger.error(f"OneBot 上传失败（永久性错误，不再重试）: {e}")
+                    break
                 if attempt < self.upload_retry:
                     delay = min(3 * 2 ** (attempt - 1), 15)
                     logger.warning(

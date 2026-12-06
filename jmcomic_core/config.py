@@ -59,8 +59,13 @@ class PluginConfig:
 
     # ---- 转换 / 压缩 ----
     pdf_resolution: float = 150.0
+    pdf_timeout: int = 600
     enable_zip: bool = False
     zip_password: str = ""
+
+    # ---- 权限 ----
+    admin_only: bool = False
+    allowed_groups: str = ""
 
     # ---- 缓存 ----
     max_cache_count: int = 20
@@ -101,10 +106,14 @@ class PluginConfig:
             max_image_count=_clamp(c.get("max_image_count", 500), 0, 100000, 500),
             # 下限 1：converter 用 DPI 做除数，0 会直接 ZeroDivisionError
             pdf_resolution=_clamp_float(c.get("pdf_resolution", 150.0), 1.0, 1200.0, 150.0),
+            pdf_timeout=_clamp(c.get("pdf_timeout", 600), 10, 7200, 600),
             enable_zip=bool(c.get("enable_zip", False)),
             zip_password=str(c.get("zip_password", "")),
-            max_cache_count=_clamp(c.get("max_cache_count", 20), 0, 10000, 20),
-            max_cache_size_mb=_clamp(c.get("max_cache_size_mb", 200), 0, 1000000, 200),
+            admin_only=bool(c.get("admin_only", False)),
+            allowed_groups=str(c.get("allowed_groups", "")),
+            # 上限与 _conf_schema.json 保持一致，避免 WebUI 提示的范围与实际裁剪不符
+            max_cache_count=_clamp(c.get("max_cache_count", 20), 0, 500, 20),
+            max_cache_size_mb=_clamp(c.get("max_cache_size_mb", 200), 0, 10000, 200),
             auto_cleanup=bool(c.get("auto_cleanup", True)),
             rate_limit_window=_clamp(c.get("rate_limit_window", 300), 0, 86400, 300),
             upload_retry=_clamp(c.get("upload_retry", 3), 1, 10, 3),
@@ -113,13 +122,25 @@ class PluginConfig:
         )
 
     @property
+    def allowed_group_ids(self) -> frozenset[int]:
+        """解析群号白名单（逗号分隔，兼容中文逗号与空格）。空集合表示不限制。"""
+        ids: set[int] = set()
+        for raw in self.allowed_groups.replace("，", ",").split(","):
+            raw = raw.strip()
+            if raw.lstrip("-").isdigit():
+                ids.add(int(raw))
+        return frozenset(ids)
+
+    @property
     def summary(self) -> str:
         """供日志输出的人类可读摘要。"""
         return (
             f"workers={self.max_workers}, format={self.image_format}, "
             f"timeout={self.download_timeout}s, cleanup={self.auto_cleanup}, "
-            f"dpi={self.pdf_resolution}, cache_max={self.max_cache_count}, "
+            f"dpi={self.pdf_resolution}, pdf_timeout={self.pdf_timeout}s, "
+            f"cache_max={self.max_cache_count}, "
             f"cache_size_mb={self.max_cache_size_mb}, zip={self.enable_zip}, "
             f"fifo={self.max_concurrent}, img_max={self.max_image_count}, "
+            f"admin_only={self.admin_only}, groups={self.allowed_groups or '*'}, "
             f"retry={self.upload_retry}, debug={self.debug_log}"
         )

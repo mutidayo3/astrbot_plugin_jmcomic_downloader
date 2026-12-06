@@ -7,15 +7,10 @@ ZIP 压缩使用 pyzipper 实现 AES-256 强加密。
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from pathlib import Path
 
 from astrbot.api import logger
-
-# A4 在 72 DPI 下的像素尺寸，同时也正好是 A4 的点数（1pt = 1/72in）。
-# 页面尺寸按 “把这些像素重新按用户设定的 DPI 解读” 换算，故 DPI 越高页面越小、
-# 印刷越精细；不涉及任何图片重编码，因此不影响文件体积。
-_A4_WIDTH_PX_AT_72DPI = 595.276
-_A4_HEIGHT_PX_AT_72DPI = 841.890
 
 
 async def convert_to_pdf(
@@ -28,7 +23,8 @@ async def convert_to_pdf(
 
     特性：
     - 直接把 ``Path`` 交给 img2pdf，由它逐张读取，避免多存一份全量字节
-    - 使用 layout_fun 在 PDF 层面控制页面尺寸，基于 DPI 换算
+    - 每页尺寸 = 该图自身像素尺寸按 ``pdf_resolution`` 换算成的点数，
+      纵横比与图片保持一致，不会被拉伸成固定纸张比例
     - 超时保护，防止转换无限挂起
 
     Args:
@@ -55,14 +51,12 @@ async def convert_to_pdf(
         # 不要先自己 read_bytes() 攒成 list：img2pdf 内部本来就要把所有图片字节
         # 留在内存里直到写出，自己再存一份等于把峰值内存翻倍（实测 141 MB 的
         # JPEG 会让 RSS 涨 143 MB），大本子极易触发 OOM Killer。
+        #
+        # get_fixed_dpi_layout_fun 是按「每张图自己的像素尺寸 / DPI」算页面大小，
+        # 因此页面纵横比恒等于图片纵横比；早先手动传固定 A4 页面尺寸的做法会让
+        # 所有页面被压成同一比例，横版页/长条页会变形。
         dpi = pdf_resolution
-        layout_fun = img2pdf.get_layout_fun(
-            (_A4_WIDTH_PX_AT_72DPI / dpi * 72, _A4_HEIGHT_PX_AT_72DPI / dpi * 72),
-            None,
-            None,
-            None,
-            None,
-        )
+        layout_fun = img2pdf.get_fixed_dpi_layout_fun((dpi, dpi))
 
         logger.info(f"正在生成 PDF 文档（{page_count} 页）...")
         with open(pdf_path, "wb") as f:
@@ -78,7 +72,10 @@ async def convert_to_pdf(
         )
     except asyncio.TimeoutError:
         logger.error(f"PDF 转换超时 ({pdf_timeout}s)，图片数量: {page_count}")
-        if pdf_path.exists():
+        # wait_for 只是取消了 future，工作线程仍持有文件句柄；
+        # Windows 上此时 unlink 会抛 PermissionError，必须吞掉，
+        # 否则用户看到的是 WinError 32 而不是真正的超时原因。
+        with contextlib.suppress(OSError):
             pdf_path.unlink()
         raise RuntimeError(f"PDF 转换超时（{pdf_timeout}秒），请减少图片数量或稍后重试") from None
 
